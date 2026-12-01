@@ -33,6 +33,7 @@ type Progress struct {
 	lastText     string
 	done         bool
 	skippedFiles []string
+	edits        *tgutil.ProgressEditQueue
 }
 
 type renderedBatchMessage struct {
@@ -89,7 +90,7 @@ func (p *Progress) render(ctx context.Context, info TaskInfo, priority bool) {
 	}
 	p.lastText = message.Text
 	p.lastUpdateAt = now
-	p.editMessage(ctx, info.TaskID(), message, true)
+	p.submit(ctx, buildBatchEditMessageRequest(p.MessageID, info.TaskID(), message, true), false)
 }
 
 func (p *Progress) OnDone(ctx context.Context, info TaskInfo, err error) {
@@ -99,26 +100,20 @@ func (p *Progress) OnDone(ctx context.Context, info TaskInfo, err error) {
 		return
 	}
 	p.done = true
-	message := buildBatchDoneMessage(info, p.skippedFiles, err)
+	message := buildBatchDoneMessage(ctx, info, p.skippedFiles, err)
 	if message.Err != nil {
 		log.FromContext(ctx).Errorf("Failed to render final batch progress message: %v", message.Err)
 		return
 	}
 	p.lastText = message.Text
-	p.editMessage(ctx, info.TaskID(), message, false)
+	p.submit(ctx, buildBatchEditMessageRequest(p.MessageID, info.TaskID(), message, false), true)
 }
 
-func (p *Progress) editMessage(ctx context.Context, taskID string, message renderedBatchMessage, cancellable bool) {
-	if message.Err != nil {
-		log.FromContext(ctx).Errorf("Failed to render batch progress message: %v", message.Err)
-		return
+func (p *Progress) submit(ctx context.Context, req *tg.MessagesEditMessageRequest, final bool) {
+	if p.edits == nil {
+		p.edits = tgutil.NewProgressEditQueue(tgutil.SendProgressEdit)
 	}
-	req := buildBatchEditMessageRequest(p.MessageID, taskID, message, cancellable)
-	if ext := tgutil.ExtFromContext(ctx); ext != nil {
-		if _, err := ext.EditMessage(p.ChatID, req); err != nil {
-			log.FromContext(ctx).Errorf("Failed to edit batch progress message: %v", err)
-		}
-	}
+	p.edits.Submit(ctx, p.ChatID, req, final)
 }
 
 func buildBatchEditMessageRequest(messageID int, taskID string, message renderedBatchMessage, cancellable bool) *tg.MessagesEditMessageRequest {
@@ -128,9 +123,7 @@ func buildBatchEditMessageRequest(messageID int, taskID string, message rendered
 		req.SetEntities(message.Entities)
 	}
 	if cancellable {
-		req.SetReplyMarkup(&tg.ReplyInlineMarkup{Rows: []tg.KeyboardButtonRow{{
-			Buttons: []tg.KeyboardButtonClass{tgutil.BuildCancelButton(taskID)},
-		}}})
+		req.SetReplyMarkup(tgutil.BuildCancelMarkup(taskID))
 	}
 	return req
 }
@@ -152,6 +145,7 @@ func buildBatchProgressMessage(info TaskInfo, skipped []string, activeLimit int)
 	uploadSpeedText := formatSpeed(uploadSpeed)
 	header := localizedProgressMarkup(i18nk.BotMsgProgressBatchStatusHeader, map[string]any{
 		"Total":         total,
+		"TotalSize":     dlutil.FormatSize(info.ActualTotalSize()),
 		"Completed":     completed,
 		"Downloaded":    downloaded,
 		"Waiting":       waiting,
@@ -187,16 +181,28 @@ func buildBatchProgressMessage(info TaskInfo, skipped []string, activeLimit int)
 	return completeBatchMessage(markup.String())
 }
 
-func buildBatchDoneMarkup(info TaskInfo, skipped []string, err error) string {
+func buildBatchDoneMarkup(ctx context.Context, info TaskInfo, skipped []string, err error) string {
 	items := info.Items()
 	totalSize := info.ActualTotalSize()
 	if totalSize == 0 {
 		totalSize = info.TotalSize()
 	}
 	if err == nil {
+		completed, _, _, failed := itemCounts(items)
+		// Keep real failures out of the skipped bucket so partial results are
+		// never reported as a full success.
+		if failed > 0 {
+			return localizedProgressMarkup(i18nk.BotMsgProgressBatchDoneWithFailed, map[string]any{
+				"Success": completed,
+				"Failed":  failed,
+				"Skipped": len(skipped),
+				"Size":    dlutil.FormatSize(totalSize),
+				"List":    failedItemsList(items, 5),
+			})
+		}
 		if len(skipped) > 0 {
 			return localizedProgressMarkup(i18nk.BotMsgProgressBatchDoneWithSkipped, map[string]any{
-				"Success": len(items),
+				"Success": completed,
 				"Skipped": len(skipped),
 				"Size":    dlutil.FormatSize(totalSize),
 			})
@@ -208,7 +214,7 @@ func buildBatchDoneMarkup(info TaskInfo, skipped []string, err error) string {
 	}
 	completed, _, _, failed := itemCounts(items)
 	incomplete := max(len(items)-completed-failed, 0)
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return localizedProgressMarkup(i18nk.BotMsgProgressBatchCanceled, map[string]any{
 			"Total":      len(items) + len(skipped),
 			"Completed":  completed,
@@ -253,8 +259,8 @@ func buildBatchDoneMarkup(info TaskInfo, skipped []string, err error) string {
 	})
 }
 
-func buildBatchDoneMessage(info TaskInfo, skipped []string, err error) renderedBatchMessage {
-	return completeBatchMessage(buildBatchDoneMarkup(info, skipped, err))
+func buildBatchDoneMessage(ctx context.Context, info TaskInfo, skipped []string, err error) renderedBatchMessage {
+	return completeBatchMessage(buildBatchDoneMarkup(ctx, info, skipped, err))
 }
 
 func formatActiveItemMarkup(item TaskItemProgress, total int) string {
@@ -449,6 +455,38 @@ func firstError(items []TaskItemProgress) string {
 		}
 	}
 	return ""
+}
+
+func failedItemsList(items []TaskItemProgress, limit int) string {
+	failed := make([]TaskItemProgress, 0, len(items))
+	for _, item := range items {
+		if item.Phase == ItemPhaseFailed {
+			failed = append(failed, item)
+		}
+	}
+	if len(failed) == 0 {
+		return ""
+	}
+	var builder strings.Builder
+	builder.WriteString("\n\n")
+	for i, item := range failed {
+		if i >= limit {
+			builder.WriteString(fmt.Sprintf("\n… +%d", len(failed)-limit))
+			break
+		}
+		builder.WriteString("\n❌ ")
+		builder.WriteString(item.Name)
+		if stage := failureStageLabel(item.FailureStage); stage != "" {
+			builder.WriteString(" (")
+			builder.WriteString(stage)
+			builder.WriteString(")")
+		}
+		if reason := truncateRunes(item.Error, 60); reason != "" {
+			builder.WriteString(": ")
+			builder.WriteString(reason)
+		}
+	}
+	return builder.String()
 }
 
 func failureStageLabel(stage FailureStage) string {

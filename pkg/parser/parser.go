@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/md5"
 	"fmt"
+	"maps"
+	"slices"
 )
 
 type Parser interface {
@@ -11,13 +13,16 @@ type Parser interface {
 	Parse(ctx context.Context, url string) (*Item, error)
 }
 
-type ConfigurableParser interface {
+type NamedParser interface {
 	Parser
-	Configure(config map[string]any) error
 	Name() string
 }
 
-// Resource is a single downloadable resource with metadata.
+type ConfigurableParser interface {
+	NamedParser
+	Configure(config map[string]any) error
+}
+
 type Resource struct {
 	URL       string            `json:"url"`
 	Filename  string            `json:"filename"` // with ext
@@ -29,7 +34,6 @@ type Resource struct {
 	Extra     map[string]any    `json:"extra"`
 }
 
-// Item represents a parsed item with metadata and resources.
 type Item struct {
 	Site        string         `json:"site"`
 	URL         string         `json:"url"` // original URL of the item
@@ -57,14 +61,15 @@ func (r *Resource) ID() string {
 	h.Write([]byte(r.Extension))
 	fmt.Fprintf(h, "%d", r.Size)
 
-	for k, v := range r.Hash {
+	// Sort keys for a stable fingerprint.
+	for _, k := range slices.Sorted(maps.Keys(r.Hash)) {
 		h.Write([]byte(k))
-		h.Write([]byte(v))
+		h.Write([]byte(r.Hash[k]))
 	}
 
-	for k, v := range r.Headers {
+	for _, k := range slices.Sorted(maps.Keys(r.Headers)) {
 		h.Write([]byte(k))
-		h.Write([]byte(v))
+		h.Write([]byte(r.Headers[k]))
 	}
 
 	return fmt.Sprintf("%x", h.Sum(nil))

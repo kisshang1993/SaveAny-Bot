@@ -11,17 +11,31 @@ import (
 	"time"
 
 	"github.com/charmbracelet/log"
+	"github.com/krau/SaveAny-Bot/common/utils/fsutil"
 	config "github.com/krau/SaveAny-Bot/config/storage"
 	"github.com/krau/SaveAny-Bot/pkg/enums/ctxkey"
 	storenum "github.com/krau/SaveAny-Bot/pkg/enums/storage"
 	"github.com/krau/SaveAny-Bot/pkg/storagetypes"
-	"github.com/rs/xid"
 )
 
 type Webdav struct {
 	config config.WebdavStorageConfig
 	client *Client
 	logger *log.Logger
+}
+
+const metadataResponseHeaderTimeout = 30 * time.Second
+
+func newHTTPClient(responseHeaderTimeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: responseHeaderTimeout,
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConns:          100,
+		},
+	}
 }
 
 func (w *Webdav) Init(ctx context.Context, cfg config.StorageConfig) error {
@@ -34,9 +48,14 @@ func (w *Webdav) Init(ctx context.Context, cfg config.StorageConfig) error {
 	}
 	w.config = *webdavConfig
 	w.logger = log.FromContext(ctx).WithPrefix(fmt.Sprintf("webdav[%s]", w.config.Name))
-	w.client = NewClient(w.config.URL, w.config.Username, w.config.Password, &http.Client{
-		Timeout: time.Hour * 12,
-	})
+	uploadResponseHeaderTimeout := time.Duration(w.config.UploadResponseHeaderTimeout) * time.Second
+	w.client = NewClientWithUploadHTTPClient(
+		w.config.URL,
+		w.config.Username,
+		w.config.Password,
+		newHTTPClient(metadataResponseHeaderTimeout),
+		newHTTPClient(uploadResponseHeaderTimeout),
+	)
 	return nil
 }
 
@@ -48,58 +67,61 @@ func (w *Webdav) Name() string {
 	return w.config.Name
 }
 
-func (w *Webdav) JoinStoragePath(p string) string {
-	return path.Join(w.config.BasePath, p)
+func (w *Webdav) JoinStoragePath(p string) (string, error) {
+	return storagetypes.SecureJoin(w.config.BasePath, p)
 }
 
 func (w *Webdav) Save(ctx context.Context, r io.Reader, storagePath string) error {
 	w.logger.Infof("Saving file to %s", storagePath)
-	storagePath = w.JoinStoragePath(storagePath)
-	ext := path.Ext(storagePath)
-	base := strings.TrimSuffix(storagePath, ext)
-	candidate := storagePath
-	if overwrite, _ := ctx.Value(ctxkey.OverwriteExisting).(bool); !overwrite {
-		for i := 1; w.existsPath(ctx, candidate); i++ {
-			candidate = fmt.Sprintf("%s_%d%s", base, i, ext)
-			if i > 1000 {
-				w.logger.Errorf("Too many attempts to find a unique filename for %s", storagePath)
-				candidate = fmt.Sprintf("%s_%s%s", base, xid.New().String(), ext)
-				break
-			}
+	candidate, err := w.JoinStoragePath(storagePath)
+	if err != nil {
+		return err
+	}
+	overwrite, _ := ctx.Value(ctxkey.OverwriteExisting).(bool)
+	if !overwrite {
+		candidate, err = fsutil.UniquePath(w.config.BasePath, storagePath, func(c string) (bool, error) {
+			return w.existsPath(ctx, c)
+		}, 1000)
+		if err != nil {
+			return err
 		}
 	}
 
 	if err := w.client.MkDir(ctx, path.Dir(candidate)); err != nil {
-		w.logger.Errorf("Failed to create directory %s: %v", path.Dir(candidate), err)
-		return ErrFailedToCreateDirectory
+		return fmt.Errorf("failed to create directory: %w", err)
 	}
-	if err := w.client.WriteFile(ctx, candidate, r); err != nil {
-		w.logger.Errorf("Failed to write file %s: %v", candidate, err)
-		return ErrFailedToWriteFile
+	if overwrite {
+		err = w.client.WriteFile(ctx, candidate, r)
+	} else {
+		err = w.client.WriteFileIfAbsent(ctx, candidate, r)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to write file: %w", err)
 	}
 	return nil
 }
 
-func (w *Webdav) Exists(ctx context.Context, storagePath string) bool {
+func (w *Webdav) Exists(ctx context.Context, storagePath string) (bool, error) {
 	w.logger.Debugf("Checking if file exists at %s", storagePath)
-	return w.existsPath(ctx, w.JoinStoragePath(storagePath))
+	fullPath, err := w.JoinStoragePath(storagePath)
+	if err != nil {
+		return false, err
+	}
+	return w.existsPath(ctx, fullPath)
 }
 
-func (w *Webdav) existsPath(ctx context.Context, storagePath string) bool {
-	exists, err := w.client.Exists(ctx, storagePath)
-	if err != nil {
-		w.logger.Errorf("Failed to check if file exists at %s: %v", storagePath, err)
-		return false
-	}
-	return exists
+func (w *Webdav) existsPath(ctx context.Context, storagePath string) (bool, error) {
+	return w.client.Exists(ctx, storagePath)
 }
 
 // ListFiles implements storage.StorageListable
 func (w *Webdav) ListFiles(ctx context.Context, dirPath string) ([]storagetypes.FileInfo, error) {
 	w.logger.Infof("Listing files in %s", dirPath)
 
-	// Join with base path
-	fullPath := path.Join(w.config.BasePath, dirPath)
+	fullPath, err := w.JoinStoragePath(dirPath)
+	if err != nil {
+		return nil, err
+	}
 
 	responses, err := w.client.ListDir(ctx, fullPath)
 	if err != nil {
@@ -109,20 +131,17 @@ func (w *Webdav) ListFiles(ctx context.Context, dirPath string) ([]storagetypes.
 
 	files := make([]storagetypes.FileInfo, 0, len(responses))
 	for _, resp := range responses {
-		// Parse the href to get the file name
 		decodedHref, err := url.PathUnescape(resp.Href)
 		if err != nil {
 			w.logger.Warnf("Failed to unescape href %q: %v; using original value", resp.Href, err)
 			decodedHref = resp.Href
 		}
 
-		// Extract filename from href
 		name := path.Base(strings.TrimSuffix(decodedHref, "/"))
 		if name == "" || name == "." {
 			continue
 		}
 
-		// Parse modification time
 		var modTime time.Time
 		if resp.Propstat.Prop.GetLastModified != "" {
 			// Try RFC1123 format (standard for WebDAV)
@@ -135,9 +154,6 @@ func (w *Webdav) ListFiles(ctx context.Context, dirPath string) ([]storagetypes.
 		}
 
 		isDir := resp.Propstat.Prop.ResourceType.IsCollection()
-
-		filePath := strings.TrimPrefix(decodedHref, path.Join("/", strings.Trim(path.Dir(fullPath), "/")))
-		filePath = strings.TrimPrefix(filePath, "/")
 
 		fileInfo := storagetypes.FileInfo{
 			Name:    name,
@@ -158,8 +174,10 @@ func (w *Webdav) ListFiles(ctx context.Context, dirPath string) ([]storagetypes.
 func (w *Webdav) OpenFile(ctx context.Context, filePath string) (io.ReadCloser, int64, error) {
 	w.logger.Infof("Opening file %s", filePath)
 
-	// Join with base path
-	fullPath := path.Join(w.config.BasePath, filePath)
+	fullPath, err := w.JoinStoragePath(filePath)
+	if err != nil {
+		return nil, 0, err
+	}
 
 	reader, size, err := w.client.ReadFile(ctx, fullPath)
 	if err != nil {

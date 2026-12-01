@@ -3,10 +3,9 @@ package handlers
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
-	"github.com/celestix/gotgproto/dispatcher"
-	"github.com/celestix/gotgproto/ext"
 	"github.com/charmbracelet/log"
 	"github.com/gotd/td/tg"
 	"github.com/krau/SaveAny-Bot/client/bot/handlers/utils/msgelem"
@@ -14,14 +13,35 @@ import (
 	"github.com/krau/SaveAny-Bot/common/i18n/i18nk"
 	"github.com/krau/SaveAny-Bot/common/utils/strutil"
 	"github.com/krau/SaveAny-Bot/common/utils/tgutil"
+	"github.com/krau/SaveAny-Bot/config"
 	"github.com/krau/SaveAny-Bot/core"
 	"github.com/krau/SaveAny-Bot/core/tasks/transfer"
 	"github.com/krau/SaveAny-Bot/pkg/enums/tasktype"
 	"github.com/krau/SaveAny-Bot/pkg/storagetypes"
 	"github.com/krau/SaveAny-Bot/pkg/tcbdata"
 	"github.com/krau/SaveAny-Bot/storage"
+	"github.com/krau/mygotg/dispatcher"
+	"github.com/krau/mygotg/ext"
 	"github.com/rs/xid"
 )
+
+// splitTransferSource splits "storage:/path" while allowing storage names
+// that contain spaces or colons. Known storage names are matched longest-first.
+func splitTransferSource(userID int64, raw string) (string, string, bool) {
+	names := config.C().GetStorageNamesByUserID(userID)
+	sort.SliceStable(names, func(i, j int) bool { return len(names[i]) > len(names[j]) })
+	for _, name := range names {
+		prefix := name + ":"
+		if after, ok := strings.CutPrefix(raw, prefix); ok {
+			return name, after, true
+		}
+	}
+	parts := strings.SplitN(raw, ":", 2)
+	if len(parts) != 2 || parts[0] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
 
 func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 	logger := log.FromContext(ctx)
@@ -32,18 +52,13 @@ func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 		return dispatcher.EndGroups
 	}
 
-	// Parse source: storage_name:/path
-	sourceParts := strings.SplitN(args[1], ":", 2)
-	if len(sourceParts) != 2 {
+	userID := responsibleUserID(update)
+	sourceStorageName, sourcePath, ok := splitTransferSource(userID, args[1])
+	if !ok {
 		ctx.Reply(update, ext.ReplyTextString(i18n.T(i18nk.BotMsgTransferErrorInvalidSource, nil)), nil)
 		return dispatcher.EndGroups
 	}
-	sourceStorageName := sourceParts[0]
-	sourcePath := sourceParts[1]
 
-	userID := update.GetUserChat().GetID()
-
-	// Get source storage
 	sourceStorage, err := storage.GetStorageByUserIDAndName(ctx, userID, sourceStorageName)
 	if err != nil {
 		logger.Errorf("Failed to get source storage by user ID and name: %s", err)
@@ -54,7 +69,6 @@ func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 		return dispatcher.EndGroups
 	}
 
-	// Check if source storage supports listing
 	listable, ok := sourceStorage.(storage.StorageListable)
 	if !ok {
 		ctx.Reply(update, ext.ReplyTextString(i18n.T(i18nk.BotMsgTransferErrorStorageNotListable, map[string]any{
@@ -63,7 +77,6 @@ func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 		return dispatcher.EndGroups
 	}
 
-	// Check if source storage supports reading
 	_, ok = sourceStorage.(storage.StorageReadable)
 	if !ok {
 		ctx.Reply(update, ext.ReplyTextString(i18n.T(i18nk.BotMsgTransferErrorStorageNotReadable, map[string]any{
@@ -72,7 +85,6 @@ func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 		return dispatcher.EndGroups
 	}
 
-	// Fetch file list
 	replied, err := ctx.Reply(update, ext.ReplyTextString(i18n.T(i18nk.BotMsgTransferInfoFetchingFiles, nil)), nil)
 	if err != nil {
 		logger.Errorf("Failed to reply: %s", err)
@@ -88,7 +100,6 @@ func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 		return dispatcher.EndGroups
 	}
 
-	// Optional filter
 	var filter *regexp.Regexp
 	if len(args) >= 3 {
 		filter, err = regexp.Compile(args[2])
@@ -101,7 +112,6 @@ func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 		}
 	}
 
-	// Filter files
 	filteredFiles := make([]storagetypes.FileInfo, 0)
 	for _, file := range files {
 		if file.IsDir {
@@ -121,7 +131,6 @@ func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 		return dispatcher.EndGroups
 	}
 
-	// Prepare file paths for callback data
 	filePaths := make([]string, 0, len(filteredFiles))
 	var totalSize int64
 	for _, file := range filteredFiles {
@@ -129,12 +138,11 @@ func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 		totalSize += file.Size
 	}
 
-	// Build storage selection keyboard
 	markup, err := msgelem.BuildAddSelectStorageKeyboard(storage.GetUserStorages(ctx, userID), tcbdata.Add{
-		TaskType:               tasktype.TaskTypeTransfer,
-		TransferSourceStorName: sourceStorageName,
-		TransferSourcePath:     sourcePath,
-		TransferFiles:          filePaths,
+		TaskType:                tasktype.TaskTypeTransfer,
+		TransferSourceStorageID: storage.ID(sourceStorage),
+		TransferSourcePath:      sourcePath,
+		TransferFiles:           filePaths,
 	})
 	if err != nil {
 		logger.Errorf("Failed to build storage selection keyboard: %s", err)
@@ -157,53 +165,49 @@ func handleTransferCmd(ctx *ext.Context, update *ext.Update) error {
 	return dispatcher.EndGroups
 }
 
-func handleTransferCallback(ctx *ext.Context, userID int64, targetStorage storage.Storage, dirPath string, data tcbdata.Add, msgID int) error {
+func handleTransferCallback(ctx *ext.Context, userID, chatID int64, targetStorage storage.Storage, dirPath string, data tcbdata.Add, msgID int) error {
 	logger := log.FromContext(ctx)
 
-	// Get source storage
-	sourceStorage, err := storage.GetStorageByUserIDAndName(ctx, userID, data.TransferSourceStorName)
+	sourceStorage, err := storage.GetStorageByUserIDAndID(ctx, userID, data.TransferSourceStorageID)
 	if err != nil {
 		logger.Errorf("Failed to get source storage: %s", err)
-		ctx.EditMessage(userID, &tg.MessagesEditMessageRequest{
+		ctx.EditMessage(chatID, &tg.MessagesEditMessageRequest{
 			ID:      msgID,
-			Message: i18n.T(i18nk.BotMsgTransferErrorStorageNotFound, map[string]any{"StorageName": data.TransferSourceStorName, "Error": err}),
+			Message: i18n.T(i18nk.BotMsgTransferErrorStorageNotFound, map[string]any{"StorageName": config.C().GetStorageNameByID(data.TransferSourceStorageID), "Error": err}),
 		})
 		return dispatcher.EndGroups
 	}
 
-	// Check if source storage supports listing
 	listable, ok := sourceStorage.(storage.StorageListable)
 	if !ok {
-		ctx.EditMessage(userID, &tg.MessagesEditMessageRequest{
+		ctx.EditMessage(chatID, &tg.MessagesEditMessageRequest{
 			ID:      msgID,
-			Message: i18n.T(i18nk.BotMsgTransferErrorStorageNotListable, map[string]any{"StorageName": data.TransferSourceStorName}),
+			Message: i18n.T(i18nk.BotMsgTransferErrorStorageNotListable, map[string]any{"StorageName": config.C().GetStorageNameByID(data.TransferSourceStorageID)}),
 		})
 		return dispatcher.EndGroups
 	}
 
 	// Re-fetch files to get FileInfo (since we only stored paths)
 	// This is necessary to get size and other metadata
-	ctx.EditMessage(userID, &tg.MessagesEditMessageRequest{
+	ctx.EditMessage(chatID, &tg.MessagesEditMessageRequest{
 		ID:      msgID,
 		Message: i18n.T(i18nk.BotMsgTransferInfoFetchingFiles, nil),
 	})
 
 	allFiles, err := listable.ListFiles(ctx, data.TransferSourcePath)
 	if err != nil {
-		ctx.EditMessage(userID, &tg.MessagesEditMessageRequest{
+		ctx.EditMessage(chatID, &tg.MessagesEditMessageRequest{
 			ID:      msgID,
 			Message: i18n.T(i18nk.BotMsgTransferErrorListFilesFailed, map[string]any{"Error": err}),
 		})
 		return dispatcher.EndGroups
 	}
 
-	// Create a map for quick lookup
 	fileMap := make(map[string]storagetypes.FileInfo)
 	for _, file := range allFiles {
 		fileMap[file.Path] = file
 	}
 
-	// Build task elements for the selected files
 	elems := make([]transfer.TaskElement, 0, len(data.TransferFiles))
 	var totalSize int64
 	for _, filePath := range data.TransferFiles {
@@ -218,33 +222,32 @@ func handleTransferCallback(ctx *ext.Context, userID int64, targetStorage storag
 	}
 
 	if len(elems) == 0 {
-		ctx.EditMessage(userID, &tg.MessagesEditMessageRequest{
+		ctx.EditMessage(chatID, &tg.MessagesEditMessageRequest{
 			ID:      msgID,
 			Message: i18n.T(i18nk.BotMsgTransferErrorNoFilesToTransfer, nil),
 		})
 		return dispatcher.EndGroups
 	}
 
-	// Create and add task
 	taskID := xid.New().String()
 	injectCtx := tgutil.ExtWithContext(ctx.Context, ctx)
 	task := transfer.NewTransferTask(
 		taskID,
 		injectCtx,
 		elems,
-		transfer.NewProgressTracker(msgID, userID),
+		transfer.NewProgressTracker(msgID, chatID),
 		true, // IgnoreErrors
 	)
 
 	if err := core.AddTask(injectCtx, task); err != nil {
-		ctx.EditMessage(userID, &tg.MessagesEditMessageRequest{
+		ctx.EditMessage(chatID, &tg.MessagesEditMessageRequest{
 			ID:      msgID,
 			Message: i18n.T(i18nk.BotMsgTransferErrorAddTaskFailed, map[string]any{"Error": err}),
 		})
 		return dispatcher.EndGroups
 	}
 
-	ctx.EditMessage(userID, &tg.MessagesEditMessageRequest{
+	ctx.EditMessage(chatID, &tg.MessagesEditMessageRequest{
 		ID: msgID,
 		Message: i18n.T(i18nk.BotMsgTransferInfoTaskAdded, map[string]any{
 			"Count":  len(elems),

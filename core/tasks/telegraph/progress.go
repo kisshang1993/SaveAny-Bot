@@ -11,6 +11,7 @@ import (
 	"github.com/gotd/td/tg"
 	"github.com/krau/SaveAny-Bot/common/i18n"
 	"github.com/krau/SaveAny-Bot/common/i18n/i18nk"
+	"github.com/krau/SaveAny-Bot/common/utils/progressutil"
 	"github.com/krau/SaveAny-Bot/common/utils/tgutil"
 )
 
@@ -43,15 +44,7 @@ func (p *Progress) OnStart(ctx context.Context, info TaskInfo) {
 	}
 	req.SetMessage(text)
 	req.SetEntities(entities)
-	req.SetReplyMarkup(&tg.ReplyInlineMarkup{
-		Rows: []tg.KeyboardButtonRow{
-			{
-				Buttons: []tg.KeyboardButtonClass{
-					tgutil.BuildCancelButton(info.TaskID()),
-				},
-			},
-		}},
-	)
+	req.SetReplyMarkup(tgutil.BuildCancelMarkup(info.TaskID()))
 	ext := tgutil.ExtFromContext(ctx)
 	if ext != nil {
 		ext.EditMessage(p.ChatID, req)
@@ -60,7 +53,7 @@ func (p *Progress) OnStart(ctx context.Context, info TaskInfo) {
 }
 
 func (p *Progress) OnProgress(ctx context.Context, info TaskInfo) {
-	if !shouldUpdateProgress(info.Downloaded(), int64(info.TotalPics())) {
+	if !progressutil.ShouldUpdateCount(info.Downloaded(), int64(info.TotalPics())) {
 		return
 	}
 	log.FromContext(ctx).Debugf("Progress update: %s, %d/%d", info.TaskID(), info.Downloaded(), info.TotalPics())
@@ -79,15 +72,7 @@ func (p *Progress) OnProgress(ctx context.Context, info TaskInfo) {
 	}
 	req.SetMessage(text)
 	req.SetEntities(entities)
-	req.SetReplyMarkup(&tg.ReplyInlineMarkup{
-		Rows: []tg.KeyboardButtonRow{
-			{
-				Buttons: []tg.KeyboardButtonClass{
-					tgutil.BuildCancelButton(info.TaskID()),
-				},
-			},
-		}},
-	)
+	req.SetReplyMarkup(tgutil.BuildCancelMarkup(info.TaskID()))
 	ext := tgutil.ExtFromContext(ctx)
 	if ext != nil {
 		ext.EditMessage(p.ChatID, req)
@@ -98,7 +83,7 @@ func (p *Progress) OnProgress(ctx context.Context, info TaskInfo) {
 func (p *Progress) OnDone(ctx context.Context, info TaskInfo, err error) {
 	logger := log.FromContext(ctx)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			logger.Infof("Telegraph task %s was canceled", info.TaskID())
 			ext := tgutil.ExtFromContext(ctx)
 			if ext != nil {

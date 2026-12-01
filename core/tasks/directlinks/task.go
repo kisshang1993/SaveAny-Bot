@@ -28,6 +28,7 @@ func (f *File) FileSize() int64 {
 }
 
 var _ core.Executable = (*Task)(nil)
+var _ core.DestinationInfo = (*Task)(nil)
 
 type Task struct {
 	ID       string
@@ -37,15 +38,14 @@ type Task struct {
 	StorPath string
 	Progress ProgressTracker
 
-	client          *http.Client // [TODO] parallel download
+	client          *http.Client
 	stream          bool
-	totalBytes      int64            // total bytes to download
-	downloadedBytes atomic.Int64     // downloaded bytes
-	totalFiles      int64            // total files to download
-	downloaded      atomic.Int64     // downloaded files count
-	processing      map[string]*File // {"url": File}
+	totalBytes      int64
+	downloadedBytes atomic.Int64
+	totalFiles      int64
+	downloaded      atomic.Int64
+	processing      map[string]*File
 	processingMu    sync.RWMutex
-	failed          map[string]error // [TODO] errors for each file
 }
 
 // Title implements core.Exectable.
@@ -111,7 +111,12 @@ func NewTask(
 	_, ok := stor.(storage.StorageCannotStream)
 	stream := config.C().Stream && !ok
 	files := make([]*File, 0, len(links))
+	seen := make(map[string]struct{}, len(links))
 	for _, link := range links {
+		if _, duplicate := seen[link]; duplicate {
+			continue
+		}
+		seen[link] = struct{}{}
 		files = append(files, &File{
 			URL: link,
 		})
@@ -127,7 +132,6 @@ func NewTask(
 		client:       http.DefaultClient,
 		processing:   make(map[string]*File),
 		processingMu: sync.RWMutex{},
-		failed:       make(map[string]error),
 		totalFiles:   int64(len(files)),
 	}
 }

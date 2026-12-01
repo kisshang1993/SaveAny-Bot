@@ -14,6 +14,12 @@ const (
 	TypeSetDefault = "setdefault"
 	TypeConfig     = "config"
 	TypeCancel     = "cancel"
+	TypeEngine     = "engine"
+	TypeTask       = "task"
+	TypeRetry      = "retry"
+	TypeWatch      = "watch"
+	TypeDir        = "dir"
+	TypeRule       = "rule"
 )
 
 const (
@@ -36,28 +42,13 @@ func IsConflictStrategy(strategy string) bool {
 	return slices.Contains(ConflictStrategyValues(), strategy)
 }
 
-// type TaskDataTGFiles struct {
-// 	Files   []tfile.TGFileMessage
-// 	AsBatch bool
-// }
-
-// type TaskDataTelegraph struct {
-// 	Pics     []string
-// 	PageNode *telegraph.Page
-// }
-
-// type TaskDataType interface {
-// 	TaskDataTGFiles | TaskDataTelegraph
-// }
-
 type Add struct {
-	// [TODO] maybe we should to spilit this into different types...
-	TaskType         tasktype.TaskType
-	SelectedStorName string
-	DirID            uint
-	SettedDir        bool
-	SelectedDirPath  string
-	ConflictStrategy string
+	TaskType          tasktype.TaskType
+	SelectedStorageID uint
+	DirID             uint
+	SettedDir         bool
+	SelectedDirPath   string
+	ConflictStrategy  string
 	// tfiles
 	Files   []tfile.TGFileMessage
 	AsBatch bool
@@ -75,12 +66,12 @@ type Add struct {
 	YtdlpURLs  []string
 	YtdlpFlags []string
 	// transfer
-	TransferSourceStorName string
-	TransferSourcePath     string
-	TransferFiles          []string // file paths relative to source storage
+	TransferSourceStorageID uint
+	TransferSourcePath      string
+	TransferFiles           []string // file paths relative to source storage
 }
 
 type SetDefaultStorage struct {
-	StorageName string
-	DirID       uint
+	StorageID uint
+	DirID     uint
 }

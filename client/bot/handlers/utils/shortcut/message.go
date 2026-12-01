@@ -2,14 +2,8 @@
 package shortcut
 
 import (
-	"encoding/json"
-	"fmt"
 	"net/url"
-	"strings"
 
-	"github.com/celestix/gotgproto/dispatcher"
-	"github.com/celestix/gotgproto/ext"
-	"github.com/celestix/gotgproto/types"
 	"github.com/charmbracelet/log"
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/tg"
@@ -20,23 +14,29 @@ import (
 	"github.com/krau/SaveAny-Bot/common/cache"
 	"github.com/krau/SaveAny-Bot/common/i18n"
 	"github.com/krau/SaveAny-Bot/common/i18n/i18nk"
+	"github.com/krau/SaveAny-Bot/common/mediafilter"
 	"github.com/krau/SaveAny-Bot/common/utils/tgutil"
 	"github.com/krau/SaveAny-Bot/common/utils/tphutil"
 	"github.com/krau/SaveAny-Bot/config"
 	"github.com/krau/SaveAny-Bot/database"
+	"github.com/krau/SaveAny-Bot/pkg/mediatype"
 	"github.com/krau/SaveAny-Bot/pkg/telegraph"
 	"github.com/krau/SaveAny-Bot/pkg/tfile"
+	"github.com/krau/mygotg/dispatcher"
+	"github.com/krau/mygotg/ext"
+	"github.com/krau/mygotg/types"
 )
 
-// 获取消息中的文件并回复等待消息, 返回等待消息, 获取到的文件
 func GetFileFromMessageWithReply(ctx *ext.Context, update *ext.Update, message *tg.Message, tfileopts ...tfile.TGFileOption) (replied *types.Message,
 	file tfile.TGFileMessage, err error,
 ) {
 	logger := log.FromContext(ctx)
 	media := message.Media
-	supported := mediautil.IsSupported(media)
-	if !supported {
+	if !mediautil.IsSupported(media) {
 		return nil, nil, dispatcher.ContinueGroups
+	}
+	if !mediafilter.Allowed(media) {
+		return nil, nil, dispatcher.EndGroups
 	}
 
 	replied, err = ctx.Reply(update, ext.ReplyTextString(i18n.T(i18nk.BotMsgCommonInfoFetchingFileInfo, nil)), nil)
@@ -44,14 +44,6 @@ func GetFileFromMessageWithReply(ctx *ext.Context, update *ext.Update, message *
 		logger.Errorf("Failed to reply: %s", err)
 		return nil, nil, dispatcher.EndGroups
 	}
-	// options := []tfile.TGFileOption{
-	// 	tfile.WithMessage(message),
-	// }
-	// if len(tfileopts) > 0 {
-	// 	options = append(options, tfileopts...)
-	// } else {
-	// 	options = append(options, tfile.WithNameIfEmpty(tgutil.GenFileNameFromMessage(*message)))
-	// }
 	file, err = tfile.FromMediaMessage(media, ctx.Raw, message, tfileopts...)
 	if err != nil {
 		logger.Errorf("Failed to get file from media: %s", err)
@@ -65,7 +57,6 @@ func GetFileFromMessageWithReply(ctx *ext.Context, update *ext.Update, message *
 
 type EditMessageFunc func(text string, markup tg.ReplyMarkupClass)
 
-// 获取链接中的文件并回复等待消息
 func GetFilesFromUpdateLinkMessageWithReplyEdit(ctx *ext.Context, update *ext.Update) (replied *types.Message, files []tfile.TGFileMessage, editReplied EditMessageFunc, err error) {
 	logger := log.FromContext(ctx)
 	msgLinks := re.TgMessageLinkRegexp.FindAllString(tgutil.ExtractMessageEntityUrlsText(update.EffectiveMessage.Message), -1)
@@ -87,7 +78,7 @@ func GetFilesFromUpdateLinkMessageWithReplyEdit(ctx *ext.Context, update *ext.Up
 			logger.Errorf("failed to edit message: %s", err)
 		}
 	}
-	user, err := database.GetUserByChatID(ctx, update.GetUserChat().GetID())
+	user, err := database.GetUserByChatID(ctx, tgutil.SenderID(update))
 	if err != nil {
 		logger.Errorf("failed to get user from db: %s", err)
 		editReplied(i18n.T(i18nk.BotMsgCommonErrorGetUserInfoFailed, map[string]any{
@@ -104,6 +95,10 @@ func GetFilesFromUpdateLinkMessageWithReplyEdit(ctx *ext.Context, update *ext.Up
 		media, ok := msg.GetMedia()
 		if !ok {
 			logger.Debugf("message %d has no media", msg.GetID())
+			return
+		}
+		if !mediautil.IsSupported(media) || !mediafilter.Allowed(media) {
+			logger.Debugf("message %d media type is filtered", msg.GetID())
 			return
 		}
 		opts := mediautil.TfileOptions(ctx, user, msg)
@@ -172,20 +167,23 @@ func GetCallbackDataWithAnswer[DataType any](ctx *ext.Context, update *ext.Updat
 }
 
 type TelegraphResult struct {
-	Pics   []string        `json:"pics"`    // image urls
+	Pics   []string        `json:"pics"`
 	TphDir string          `json:"tph_dir"` // telegraph path, unescaped
-	Page   *telegraph.Page `json:"page"`    // telegraph page node
+	Page   *telegraph.Page `json:"page"`
 }
 
-// return replied message, image urls, telegraph path(unescaped), error
 func GetTphPicsFromMessageWithReply(ctx *ext.Context, update *ext.Update) (*types.Message, *TelegraphResult, error) {
 	logger := log.FromContext(ctx)
+	if !mediafilter.Allows(mediatype.Image) {
+		ctx.Reply(update, ext.ReplyTextString(i18n.T(i18nk.BotMsgCommonErrorNoSavableFilesFound)), nil)
+		return nil, nil, dispatcher.EndGroups
+	}
 	tphurl := findTelegraphURL(update.EffectiveMessage.Message)
 	if tphurl == "" {
 		logger.Warnf("No telegraph url found but called handleTelegraph")
 		return nil, nil, dispatcher.ContinueGroups
 	}
-	pagepath, err := parseTelegraphPagePath(tphurl)
+	pagepath, err := tphutil.ParsePagePath(tphurl)
 	if err != nil {
 		logger.Errorf("Failed to parse telegraph path: %s", err)
 		ctx.Reply(update, ext.ReplyTextString(i18n.T(i18nk.BotMsgCommonErrorParseTelegraphPathFailed, map[string]any{
@@ -209,32 +207,7 @@ func GetTphPicsFromMessageWithReply(ctx *ext.Context, update *ext.Update) (*type
 	}
 	imgs := make([]string, 0)
 	for _, elem := range page.Content {
-		var node telegraph.NodeElement
-		data, err := json.Marshal(elem)
-		if err != nil {
-			logger.Errorf("Failed to marshal element: %s", err)
-			continue
-		}
-		err = json.Unmarshal(data, &node)
-		if err != nil {
-			logger.Errorf("Failed to unmarshal element: %s", err)
-			continue
-		}
-
-		if len(node.Children) != 0 {
-			for _, child := range node.Children {
-				imgs = append(imgs, tphutil.GetNodeImages(child)...)
-			}
-		}
-		if node.Tag == "img" {
-			if src, ok := node.Attrs["src"]; ok {
-				if strings.HasPrefix(src, "/file/") {
-					// handle images on telegra.ph server
-					src = "https://telegra.ph" + src
-				}
-				imgs = append(imgs, src)
-			}
-		}
+		imgs = append(imgs, tphutil.GetNodeImages(elem)...)
 	}
 	if len(imgs) == 0 {
 		logger.Warn("No images found in telegraph page")
@@ -258,7 +231,7 @@ func findTelegraphURL(msg *tg.Message) string {
 			if firstMatch == "" {
 				firstMatch = tphurl
 			}
-			if _, err := parseTelegraphPagePath(tphurl); err == nil {
+			if _, err := tphutil.ParsePagePath(tphurl); err == nil {
 				return tphurl
 			}
 		}
@@ -273,27 +246,4 @@ func findTelegraphURL(msg *tg.Message) string {
 		return tphurl
 	}
 	return firstMatch
-}
-
-func parseTelegraphPagePath(pageURL string) (string, error) {
-	u, err := url.Parse(pageURL)
-	if err != nil {
-		return "", fmt.Errorf("invalid telegraph URL: %w", err)
-	}
-	if u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "telegra.ph") {
-		return "", fmt.Errorf("invalid telegraph URL host: %s", u.Host)
-	}
-	pagepath := strings.Trim(u.EscapedPath(), "/")
-	if pagepath == "" || strings.Contains(pagepath, "/") {
-		return "", fmt.Errorf("invalid telegraph URL path: %s", u.Path)
-	}
-	pagepath, err = url.PathUnescape(pagepath)
-	if err != nil {
-		return "", fmt.Errorf("failed to unescape telegraph path: %w", err)
-	}
-	pagepath = strings.TrimSpace(pagepath)
-	if pagepath == "" || strings.Contains(pagepath, "/") {
-		return "", fmt.Errorf("invalid telegraph URL path: %s", u.Path)
-	}
-	return pagepath, nil
 }

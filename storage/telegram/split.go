@@ -10,6 +10,19 @@ import (
 	"time"
 )
 
+// ctxReader aborts a copy when the task context is cancelled.
+type ctxReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r ctxReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
 type splitWriter struct {
 	baseName    string
 	partSize    int64
@@ -88,7 +101,6 @@ func (w *splitWriter) partName(partNum int) string {
 func (w *splitWriter) finalize() error {
 	w.totalParts = w.currentPart
 
-	// 如果只有一个分卷,直接重命名为 .zip
 	if w.totalParts == 1 {
 		oldName := fmt.Sprintf("%s.zip.001", w.baseName)
 		newName := fmt.Sprintf("%s.zip", w.baseName)
@@ -121,7 +133,7 @@ func CreateSplitZip(ctx context.Context, reader io.Reader, size int64, fileName,
 		return fmt.Errorf("failed to create zip header: %w", err)
 	}
 
-	copied, err := io.Copy(writer, reader)
+	copied, err := io.Copy(writer, ctxReader{ctx: ctx, reader: reader})
 	if err != nil {
 		return fmt.Errorf("failed to write data: %w", err)
 	}

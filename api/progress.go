@@ -1,15 +1,18 @@
 package api
 
 import (
+	"context"
 	"sync"
 	"time"
 
+	"github.com/krau/SaveAny-Bot/config"
+	"github.com/krau/SaveAny-Bot/core"
 	"github.com/krau/SaveAny-Bot/pkg/taskevent"
 )
 
-// TaskProgressInfo stores the progress of an API-submitted task. All fields are
-// guarded by mu. It implements taskevent.Sink so the task layer can update it
-// without knowing about the API.
+// TaskProgressInfo stores live progress for a task. All fields are guarded by
+// mu. It implements taskevent.Sink so the task layer can update it without
+// knowing about the API.
 type TaskProgressInfo struct {
 	mu              sync.Mutex
 	TaskID          string
@@ -20,18 +23,17 @@ type TaskProgressInfo struct {
 	DownloadedBytes int64
 	TotalFiles      int
 	DownloadedFiles int
+	StorageID       uint
 	Storage         string
 	Path            string
-	Error           string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
-	StartedAt       time.Time
 	Webhook         string
 	webhookNotified bool
 }
 
-// progressStore holds all API tasks. Entries are removed a fixed duration after
-// they reach a terminal state to bound memory usage.
+// progressStore holds all tracked tasks. Entries are removed a fixed duration
+// after they reach a terminal state to bound memory usage.
 type progressStore struct {
 	mu        sync.RWMutex
 	tasks     map[string]*TaskProgressInfo
@@ -43,13 +45,26 @@ var store = &progressStore{
 	retention: 24 * time.Hour,
 }
 
-// RegisterTask registers a new API task and returns its progress info.
+// TaskProgressSink creates the in-memory observer used by tasks started
+// outside the API. Their progress is rendered in the task list but no webhook
+// is attached.
+func TaskProgressSink(task core.Executable) taskevent.Sink {
+	storageName := ""
+	storagePath := ""
+	if destination, ok := task.(core.DestinationInfo); ok {
+		storageName = destination.StorageName()
+		storagePath = destination.StoragePath()
+	}
+	return RegisterTask(task.TaskID(), task.Type().String(), storageName, storagePath, task.Title(), "")
+}
+
 func RegisterTask(taskID, taskType, storage, path, title, webhook string) *TaskProgressInfo {
 	info := &TaskProgressInfo{
 		TaskID:    taskID,
 		Type:      taskType,
 		Status:    TaskStatusQueued,
 		Title:     title,
+		StorageID: config.C().GetStorageIDByName(storage),
 		Storage:   storage,
 		Path:      path,
 		CreatedAt: time.Now(),
@@ -64,7 +79,6 @@ func RegisterTask(taskID, taskType, storage, path, title, webhook string) *TaskP
 	return info
 }
 
-// GetTask returns the progress info for a task.
 func GetTask(taskID string) (*TaskProgressInfo, bool) {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -72,7 +86,6 @@ func GetTask(taskID string) (*TaskProgressInfo, bool) {
 	return info, ok
 }
 
-// GetAllTasks returns all tracked tasks.
 func GetAllTasks() []*TaskProgressInfo {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -84,7 +97,6 @@ func GetAllTasks() []*TaskProgressInfo {
 	return tasks
 }
 
-// DeleteTask removes a task record.
 func DeleteTask(taskID string) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -99,7 +111,7 @@ func CleanupExpired() {
 	defer store.mu.Unlock()
 	for id, info := range store.tasks {
 		info.mu.Lock()
-		terminal := info.Status == TaskStatusCompleted || info.Status == TaskStatusFailed || info.Status == TaskStatusCancelled
+		terminal := info.Status.IsTerminal()
 		stale := terminal && now.Sub(info.UpdatedAt) > store.retention
 		info.mu.Unlock()
 		if stale {
@@ -125,46 +137,30 @@ func StartCleanupLoop(ctx interface{ Done() <-chan struct{} }) {
 	}()
 }
 
-// UpdateStatus sets the task status.
-func (t *TaskProgressInfo) UpdateStatus(status TaskStatus) {
-	t.mu.Lock()
-	t.Status = status
-	t.UpdatedAt = time.Now()
-	if status == TaskStatusRunning && t.StartedAt.IsZero() {
-		t.StartedAt = t.UpdatedAt
-	}
-	t.mu.Unlock()
-}
-
-// SetError marks the task failed with an error message.
-func (t *TaskProgressInfo) SetError(err string) {
-	t.mu.Lock()
-	t.Error = err
-	t.Status = TaskStatusFailed
-	t.UpdatedAt = time.Now()
-	t.mu.Unlock()
-}
-
 // snapshot returns a point-in-time copy of the fields needed to render a
 // response, so callers never touch the mutex directly.
-func (t *TaskProgressInfo) snapshot() (status TaskStatus, total, downloaded int64, totalFiles, downloadedFiles int, startedAt time.Time, err string, updatedAt time.Time) {
+func (t *TaskProgressInfo) snapshot() (total, downloaded int64, totalFiles, downloadedFiles int, updatedAt time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.Status, t.TotalBytes, t.DownloadedBytes, t.TotalFiles, t.DownloadedFiles, t.StartedAt, t.Error, t.UpdatedAt
+	return t.TotalBytes, t.DownloadedBytes, t.TotalFiles, t.DownloadedFiles, t.UpdatedAt
 }
 
 // Emit implements taskevent.Sink. It translates task lifecycle events into
 // status/progress updates and fires the webhook on terminal transitions.
 func (t *TaskProgressInfo) Emit(e taskevent.Event) {
 	t.mu.Lock()
+	if t.Status.IsTerminal() {
+		t.mu.Unlock()
+		return
+	}
 	switch e.Phase {
 	case taskevent.PhaseStart:
 		t.Status = TaskStatusRunning
-		if t.StartedAt.IsZero() {
-			t.StartedAt = time.Now()
-		}
 		if e.TotalBytes > 0 {
 			t.TotalBytes = e.TotalBytes
+		}
+		if e.TotalFiles > 0 {
+			t.TotalFiles = e.TotalFiles
 		}
 	case taskevent.PhaseProgress:
 		t.Status = TaskStatusRunning
@@ -179,38 +175,31 @@ func (t *TaskProgressInfo) Emit(e taskevent.Event) {
 			t.DownloadedFiles = e.DownloadedFiles
 		}
 	case taskevent.PhaseDone:
-		if e.Err != nil {
+		if e.Path != "" {
+			t.Path = e.Path
+		}
+		switch {
+		case e.Cancelled:
+			t.Status = TaskStatusCancelled
+		case e.Err != nil:
 			t.Status = TaskStatusFailed
-			t.Error = e.Err.Error()
-		} else {
+		case e.Partial:
+			t.Status = TaskStatusPartial
+		default:
 			t.Status = TaskStatusCompleted
 		}
 	}
 	t.UpdatedAt = time.Now()
-	notify := t.Webhook != "" && !t.webhookNotified && (t.Status == TaskStatusCompleted || t.Status == TaskStatusFailed)
+	notify := t.Webhook != "" && !t.webhookNotified && t.Status.IsTerminal() && t.Status != TaskStatusCancelled
+	status := t.Status
+	path := t.Path
 	if notify {
 		t.webhookNotified = true
 	}
 	t.mu.Unlock()
 
 	if notify {
-		payload := CreateWebhookPayload(t.TaskID, t.Type, t.Status, t.Storage, t.Path, e.Err)
-		SendWebhook(nil, payload)
+		payload := CreateWebhookPayload(t.TaskID, t.Type, status, t.StorageID, t.Storage, path, e.Err)
+		SendWebhook(context.Background(), payload)
 	}
 }
-
-// ProgressTracker is retained for compatibility but is no longer the primary
-// progress path; taskevent drives updates now. These methods are safe no-ops
-// when called on a nil receiver.
-type ProgressTracker struct{}
-
-func NewProgressTracker(taskID, taskType, storage, path, title, webhook string) *ProgressTracker {
-	return &ProgressTracker{}
-}
-
-func (p *ProgressTracker) OnStart(totalBytes int64, totalFiles int)              {}
-func (p *ProgressTracker) OnProgress(downloadedBytes int64, downloadedFiles int) {}
-func (p *ProgressTracker) OnDone(err error)                                      {}
-func (p *ProgressTracker) GetInfo() *TaskProgressInfo                            { return nil }
-func (p *ProgressTracker) UpdateProgressBytes(bytes int64)                       {}
-func (p *ProgressTracker) UpdateProgressFiles(files int)                         {}

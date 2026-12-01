@@ -5,11 +5,16 @@ import (
 	"time"
 )
 
-func getHttpClient() *http.Client {
+const metadataResponseHeaderTimeout = 30 * time.Second
+
+func getHTTPClient(responseHeaderTimeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: 12 * time.Hour,
 		Transport: &http.Transport{
-			TLSHandshakeTimeout: 10 * time.Second,
+			Proxy:                 http.ProxyFromEnvironment,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: responseHeaderTimeout,
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConns:          100,
 		},
 	}
 }

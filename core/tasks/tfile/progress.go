@@ -14,6 +14,7 @@ import (
 	"github.com/krau/SaveAny-Bot/common/i18n"
 	"github.com/krau/SaveAny-Bot/common/i18n/i18nk"
 	"github.com/krau/SaveAny-Bot/common/utils/dlutil"
+	"github.com/krau/SaveAny-Bot/common/utils/progressutil"
 	"github.com/krau/SaveAny-Bot/common/utils/tgutil"
 )
 
@@ -38,6 +39,7 @@ type Progress struct {
 	lastUpdatePercent atomic.Int32
 	lastUpdateAt      atomic.Int64
 	updateMu          sync.Mutex
+	edits             *tgutil.ProgressEditQueue
 	uploadAttempt     int
 	uploadedBytes     int64
 	actualSize        int64
@@ -111,7 +113,7 @@ func (p *Progress) OnProgress(ctx context.Context, info TaskInfo, downloaded, to
 
 func shouldUpdateSingleDownloadProgress(total, downloaded int64, lastPercent int, elapsed time.Duration) bool {
 	if total > 0 {
-		return shouldUpdateProgress(total, downloaded, lastPercent)
+		return progressutil.ShouldUpdate(total, downloaded, lastPercent)
 	}
 	return downloaded > 0 && elapsed >= uploadProgressMaxInterval
 }
@@ -183,7 +185,7 @@ func shouldUpdateUploadProgress(total, uploaded int64, lastPercent int, elapsed 
 	if percent == lastPercent {
 		return elapsed >= uploadProgressMaxInterval
 	}
-	return shouldUpdateProgress(total, uploaded, lastPercent) || elapsed >= uploadProgressMaxInterval
+	return progressutil.ShouldUpdate(total, uploaded, lastPercent) || elapsed >= uploadProgressMaxInterval
 }
 
 func singleUploadPhase(attempt int) singleProgressPhase {
@@ -202,7 +204,7 @@ func (p *Progress) OnDone(ctx context.Context, info TaskInfo, err error) {
 		log.FromContext(ctx).Debugf("Progress done for file [%s]", info.FileName())
 	}
 
-	p.editMessage(ctx, info.TaskID(), buildSingleDoneMessage(info, p.doneSize(info), err), false)
+	p.editMessage(ctx, info.TaskID(), buildSingleDoneMessage(ctx, info, p.doneSize(info), err), false)
 }
 
 func (p *Progress) doneSize(info TaskInfo) int64 {
@@ -219,9 +221,12 @@ func (p *Progress) editMessage(ctx context.Context, taskID string, message rende
 	}
 	req := buildSingleEditMessageRequest(p.MessageID, taskID, message, cancellable)
 	if ext := tgutil.ExtFromContext(ctx); ext != nil {
-		if _, err := ext.EditMessage(p.ChatID, req); err != nil {
-			log.FromContext(ctx).Errorf("Failed to edit file progress message: %v", err)
+		if p.edits == nil {
+			p.edits = tgutil.NewProgressEditQueue(tgutil.SendProgressEdit)
 		}
+		// Queue the edit so a FLOOD_WAIT or a slow RPC never blocks the
+		// transfer goroutine that is holding the progress mutex.
+		p.edits.Submit(ctx, p.ChatID, req, !cancellable)
 	}
 }
 
@@ -232,9 +237,7 @@ func buildSingleEditMessageRequest(messageID int, taskID string, message rendere
 		req.SetEntities(message.Entities)
 	}
 	if cancellable {
-		req.SetReplyMarkup(&tg.ReplyInlineMarkup{Rows: []tg.KeyboardButtonRow{{
-			Buttons: []tg.KeyboardButtonClass{tgutil.BuildCancelButton(taskID)},
-		}}})
+		req.SetReplyMarkup(tgutil.BuildCancelMarkup(taskID))
 	}
 	return req
 }
@@ -282,7 +285,7 @@ func buildSingleProgressMessage(
 	return completeSingleMessage(markup)
 }
 
-func buildSingleDoneMessage(info TaskInfo, size int64, err error) renderedSingleMessage {
+func buildSingleDoneMessage(ctx context.Context, info TaskInfo, size int64, err error) renderedSingleMessage {
 	data := map[string]any{
 		"Name":        info.FileName(),
 		"Size":        dlutil.FormatSize(max(size, 0)),
@@ -292,7 +295,7 @@ func buildSingleDoneMessage(info TaskInfo, size int64, err error) renderedSingle
 	switch {
 	case err == nil:
 		key = i18nk.BotMsgProgressSingleDone
-	case errors.Is(err, context.Canceled):
+	case errors.Is(ctx.Err(), context.Canceled):
 		key = i18nk.BotMsgProgressSingleCanceled
 	default:
 		data["Reason"] = truncateSingleError(err.Error())

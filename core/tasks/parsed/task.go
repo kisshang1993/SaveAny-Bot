@@ -16,6 +16,7 @@ import (
 )
 
 var _ core.Executable = (*Task)(nil)
+var _ core.DestinationInfo = (*Task)(nil)
 
 type Task struct {
 	ID         string
@@ -23,17 +24,16 @@ type Task struct {
 	Stor       storage.Storage
 	StorPath   string
 	item       *parser.Item
-	httpClient *http.Client // [TODO] btorrent support?
+	httpClient *http.Client
 	progress   ProgressTracker
 	stream     bool
 
 	totalResources  int64
-	downloaded      atomic.Int64 // downloaded resources count
-	totalBytes      int64        // total bytes to download
-	downloadedBytes atomic.Int64 // downloaded bytes count
+	downloaded      atomic.Int64
+	totalBytes      int64
+	downloadedBytes atomic.Int64
 	processing      map[string]ResourceInfo
 	processingMu    sync.RWMutex
-	failed          map[string]error // [TODO] errors for each resource
 }
 
 // Title implements core.Exectable.
@@ -84,6 +84,5 @@ func NewTask(
 		progress:        progressTracker,
 		processing:      make(map[string]ResourceInfo),
 		processingMu:    sync.RWMutex{},
-		failed:          make(map[string]error),
 	}
 }

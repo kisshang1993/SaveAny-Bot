@@ -50,46 +50,86 @@ func (tq *TaskQueue[T]) Add(task *Task[T]) error {
 	return nil
 }
 
+// ErrQueueClosed is returned by Get when the queue is closed and no tasks remain.
+var ErrQueueClosed = errors.New("queue is closed and empty")
+
 // Get retrieves and removes the next non-cancelled task from the queue, adding it to the running tasks.
 // Blocks until a task is available or the queue is closed.
 func (tq *TaskQueue[T]) Get() (*Task[T], error) {
 	tq.mu.Lock()
 	defer tq.mu.Unlock()
 
-	for tq.tasks.Len() == 0 && !tq.closed {
-		tq.cond.Wait()
-	}
+	for {
+		for tq.tasks.Len() == 0 && !tq.closed {
+			tq.cond.Wait()
+		}
 
-	if tq.closed && tq.tasks.Len() == 0 {
-		return nil, fmt.Errorf("queue is closed and empty")
-	}
+		for tq.tasks.Len() > 0 {
+			element := tq.tasks.Front()
+			task := element.Value.(*Task[T])
 
-	for tq.tasks.Len() > 0 {
-		element := tq.tasks.Front()
-		task := element.Value.(*Task[T])
+			tq.tasks.Remove(element)
+			task.element = nil
 
-		tq.tasks.Remove(element)
-		task.element = nil
+			if task.Cancelled() {
+				// Skip cancelled tasks and release their IDs.
+				delete(tq.taskMap, task.ID)
+				continue
+			}
 
-		if !task.Cancelled() {
 			tq.runningTaskMap[task.ID] = task
 			return task, nil
 		}
-	}
 
-	if !tq.closed {
-		return tq.Get()
+		if tq.closed {
+			return nil, ErrQueueClosed
+		}
 	}
-
-	return nil, fmt.Errorf("queue is closed and empty")
 }
 
 // Done stops(cancels) and removes the task from the running tasks.
 func (tq *TaskQueue[T]) Done(taskID string) {
 	tq.mu.Lock()
-	defer tq.mu.Unlock()
+	task := tq.taskMap[taskID]
+	if task == nil {
+		task = tq.runningTaskMap[taskID]
+	}
 	delete(tq.taskMap, taskID)
 	delete(tq.runningTaskMap, taskID)
+	tq.mu.Unlock()
+	if task != nil {
+		task.Cancel()
+	}
+}
+
+// GetTask returns the queued or running task with the given ID.
+func (tq *TaskQueue[T]) GetTask(taskID string) (*Task[T], bool) {
+	tq.mu.RLock()
+	defer tq.mu.RUnlock()
+	task, ok := tq.taskMap[taskID]
+	if !ok {
+		task, ok = tq.runningTaskMap[taskID]
+	}
+	return task, ok
+}
+
+// Has reports whether the task is queued or running.
+func (tq *TaskQueue[T]) Has(taskID string) bool {
+	tq.mu.RLock()
+	defer tq.mu.RUnlock()
+	if _, ok := tq.taskMap[taskID]; ok {
+		return true
+	}
+	_, ok := tq.runningTaskMap[taskID]
+	return ok
+}
+
+// IsRunning reports whether the task is currently being executed.
+func (tq *TaskQueue[T]) IsRunning(taskID string) bool {
+	tq.mu.RLock()
+	defer tq.mu.RUnlock()
+	_, ok := tq.runningTaskMap[taskID]
+	return ok
 }
 
 func (tq *TaskQueue[T]) Length() int {
@@ -180,4 +220,12 @@ func (tq *TaskQueue[T]) Close() {
 
 	tq.closed = true
 	tq.cond.Broadcast()
+}
+
+// ActiveCount returns the number of queued and running tasks, including
+// tasks whose context has already been cancelled.
+func (tq *TaskQueue[T]) ActiveCount() int {
+	tq.mu.RLock()
+	defer tq.mu.RUnlock()
+	return tq.tasks.Len() + len(tq.runningTaskMap)
 }

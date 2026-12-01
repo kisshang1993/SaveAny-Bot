@@ -4,33 +4,32 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
-	"github.com/celestix/gotgproto/ext"
 	"github.com/charmbracelet/log"
 	"github.com/gotd/td/tg"
 	"github.com/krau/SaveAny-Bot/client/bot"
+	"github.com/krau/SaveAny-Bot/client/bot/handlers/utils/mediautil"
 	userclient "github.com/krau/SaveAny-Bot/client/user"
+	"github.com/krau/SaveAny-Bot/common/utils/strutil"
 	"github.com/krau/SaveAny-Bot/common/utils/tgutil"
 	"github.com/krau/SaveAny-Bot/pkg/tfile"
+	"github.com/krau/mygotg/ext"
 )
 
-// MessageContext 保存消息和获取它所用的 context
 type MessageContext struct {
 	Message *tg.Message
 	Client  *ext.Context
 }
 
-// getClientContext 获取可用的客户端上下文
 // 优先使用 Bot，失败后回退到 Userbot
 func getClientContext() (*ext.Context, error) {
-	// 首先尝试获取 Bot context
 	if botCtx := bot.ExtContext(); botCtx != nil {
 		return botCtx, nil
 	}
 
-	// 回退到 Userbot
 	if uc := userclient.GetCtx(); uc != nil {
 		return uc, nil
 	}
@@ -38,28 +37,22 @@ func getClientContext() (*ext.Context, error) {
 	return nil, fmt.Errorf("no client available (bot and userbot are not initialized)")
 }
 
-// resolveChatID 解析聊天 ID
 func resolveChatID(_ context.Context, idOrUsername string) (int64, error) {
-	// 如果是数字 ID
-	if id, err := strconv.ParseInt(idOrUsername, 10, 64); err == nil {
-		// 私有频道 ID 需要加上 -100 前缀
-		if id > 0 {
-			return -1000000000000 - id, nil
+	if id, err := strconv.ParseInt(strings.TrimPrefix(idOrUsername, "@"), 10, 64); err == nil {
+		if id == 0 {
+			return 0, fmt.Errorf("chat ID must not be zero")
 		}
 		return id, nil
 	}
 
-	// 获取可用的客户端上下文
 	clientCtx, err := getClientContext()
 	if err != nil {
 		return 0, err
 	}
 
-	// 使用 tgutil 的 ParseChatID
 	return tgutil.ParseChatID(clientCtx, idOrUsername)
 }
 
-// ParseMessageLink 解析 Telegram 消息链接
 // 支持的域名: t.me, telegram.me
 // 支持格式:
 // - https://t.me/username/123
@@ -74,11 +67,9 @@ func ParseMessageLink(ctx context.Context, link string) (int64, int, error) {
 	paths := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
 
 	if cmt := u.Query().Get("comment"); cmt != "" {
-		// 频道评论的消息链接
 		if len(paths) < 1 {
 			return 0, 0, fmt.Errorf("invalid message link format: %s", link)
 		}
-		// 简化处理：返回错误，提示不支持评论链接
 		return 0, 0, fmt.Errorf("comment links are not supported")
 	}
 
@@ -100,7 +91,13 @@ func ParseMessageLink(ctx context.Context, link string) (int64, int, error) {
 		if paths[0] != "c" {
 			chatPart = paths[0]
 		}
-		chatID, err := resolveChatID(ctx, chatPart)
+		var chatID int64
+		var err error
+		if paths[0] == "c" {
+			chatID, err = tgutil.ParseChannelID(nil, chatPart)
+		} else {
+			chatID, err = resolveChatID(ctx, chatPart)
+		}
 		if err != nil {
 			return 0, 0, fmt.Errorf("failed to resolve chat ID: %w", err)
 		}
@@ -114,7 +111,7 @@ func ParseMessageLink(ctx context.Context, link string) (int64, int, error) {
 		if paths[0] != "c" {
 			return 0, 0, fmt.Errorf("invalid message link format: %s", link)
 		}
-		chatID, err := resolveChatID(ctx, paths[1])
+		chatID, err := tgutil.ParseChannelID(nil, paths[1])
 		if err != nil {
 			return 0, 0, fmt.Errorf("failed to resolve chat ID: %w", err)
 		}
@@ -127,10 +124,8 @@ func ParseMessageLink(ctx context.Context, link string) (int64, int, error) {
 	return 0, 0, fmt.Errorf("invalid message link format: %s", link)
 }
 
-// getMessageWithContext 通过 ID 获取消息，返回消息和使用的 context
 // 确保消息获取和后续文件创建使用同一个 context
 func getMessageWithContext(_ context.Context, chatID int64, msgID int) (*MessageContext, error) {
-	// 首先尝试使用 Bot
 	if botCtx := bot.ExtContext(); botCtx != nil {
 		msg, err := tgutil.GetMessageByID(botCtx, chatID, msgID)
 		if err == nil {
@@ -138,7 +133,6 @@ func getMessageWithContext(_ context.Context, chatID int64, msgID int) (*Message
 		}
 	}
 
-	// 回退到 Userbot
 	uc := userclient.GetCtx()
 	if uc == nil {
 		return nil, fmt.Errorf("userbot not initialized and bot cannot access this message")
@@ -152,7 +146,6 @@ func getMessageWithContext(_ context.Context, chatID int64, msgID int) (*Message
 	return &MessageContext{Message: msg, Client: uc}, nil
 }
 
-// getGroupedMessagesWithContext 获取媒体组消息，返回消息列表和使用的 context
 // 确保消息获取和后续文件创建使用同一个 context
 func getGroupedMessagesWithContext(ctx *MessageContext, chatID int64) ([]*tg.Message, error) {
 	msg := ctx.Message
@@ -163,7 +156,6 @@ func getGroupedMessagesWithContext(ctx *MessageContext, chatID int64) ([]*tg.Mes
 		return []*tg.Message{msg}, nil
 	}
 
-	// 使用获取原始消息的同一个 client 获取媒体组
 	msgs, err := tgutil.GetGroupedMessages(clientCtx, chatID, msg)
 	if err != nil || len(msgs) == 0 {
 		// 如果获取失败，至少返回原始消息
@@ -173,9 +165,6 @@ func getGroupedMessagesWithContext(ctx *MessageContext, chatID int64) ([]*tg.Mes
 	return msgs, nil
 }
 
-// ExtractFilesFromLinks 从消息链接中提取文件
-// 每个文件的处理流程：解析链接 -> 获取消息 -> 获取媒体组 -> 创建文件对象
-// 对于单个文件，全程使用同一个 client context，不会交叉
 func ExtractFilesFromLinks(ctx context.Context, links []string) ([]tfile.TGFileMessage, error) {
 	logger := log.FromContext(ctx)
 	var files []tfile.TGFileMessage
@@ -186,7 +175,6 @@ func ExtractFilesFromLinks(ctx context.Context, links []string) ([]tfile.TGFileM
 			continue
 		}
 
-		// 验证链接格式
 		if !isValidMessageLink(link) {
 			logger.Errorf("Invalid message link format: %s", link)
 			continue
@@ -198,11 +186,13 @@ func ExtractFilesFromLinks(ctx context.Context, links []string) ([]tfile.TGFileM
 			continue
 		}
 
-		// 解析链接 URL 检查是否有 single 参数
-		u, _ := url.Parse(link)
-		single := u != nil && u.Query().Has("single")
+		u, err := url.Parse(link)
+		if err != nil {
+			logger.Warnf("Invalid message link %s: %v", link, err)
+			continue
+		}
+		single := u.Query().Has("single")
 
-		// 获取消息和使用的 context（Bot 优先，失败回退 Userbot）
 		msgCtx, err := getMessageWithContext(ctx, chatID, msgID)
 		if err != nil {
 			logger.Errorf("Failed to get message %d from chat %d: %v", msgID, chatID, err)
@@ -223,10 +213,8 @@ func ExtractFilesFromLinks(ctx context.Context, links []string) ([]tfile.TGFileM
 			continue
 		}
 
-		// 检查是否是媒体组
 		groupID, isGroup := msg.GetGroupedID()
 		if isGroup && groupID != 0 && !single {
-			// 使用同一个 client context 获取媒体组
 			groupMsgs, err := getGroupedMessagesWithContext(msgCtx, chatID)
 			if err != nil {
 				logger.Errorf("Failed to get grouped messages: %v", err)
@@ -239,7 +227,6 @@ func ExtractFilesFromLinks(ctx context.Context, links []string) ([]tfile.TGFileM
 					if !ok {
 						continue
 					}
-					// 使用获取消息时使用的同一个 client context 创建文件
 					file, err := tfile.FromMediaMessage(gmedia, clientCtx.Raw, gmsg)
 					if err != nil {
 						logger.Errorf("Failed to create file from media: %v", err)
@@ -251,7 +238,6 @@ func ExtractFilesFromLinks(ctx context.Context, links []string) ([]tfile.TGFileM
 			}
 		}
 
-		// 单个文件 - 使用获取消息时使用的同一个 client context 创建文件
 		file, err := tfile.FromMediaMessage(media, clientCtx.Raw, msg)
 		if err != nil {
 			logger.Errorf("Failed to create file from media: %v", err)
@@ -267,7 +253,6 @@ func ExtractFilesFromLinks(ctx context.Context, links []string) ([]tfile.TGFileM
 	return files, nil
 }
 
-// isValidMessageLink 检查是否是有效的 Telegram 消息链接
 func isValidMessageLink(link string) bool {
 	for _, prefix := range []string{
 		"https://t.me/",
@@ -280,4 +265,74 @@ func isValidMessageLink(link string) bool {
 		}
 	}
 	return false
+}
+
+// ExtractFilesFromRange resolves a chat and message ID range and returns the
+// supported media messages as files. It is the web equivalent of the bot's
+// batch /save syntax.
+func ExtractFilesFromRange(ctx context.Context, chatRef, rangeRef, filterRef string) ([]tfile.TGFileMessage, error) {
+	logger := log.FromContext(ctx)
+	chatRef = strings.TrimSpace(chatRef)
+	rangeRef = strings.TrimSpace(rangeRef)
+	if chatRef == "" {
+		return nil, fmt.Errorf("chat_id is required")
+	}
+	start, end, err := strutil.ParseIntStrRange(rangeRef, "-")
+	if err != nil {
+		return nil, fmt.Errorf("invalid message range: %w", err)
+	}
+
+	clientCtx, err := getClientContext()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := strconv.ParseInt(strings.TrimPrefix(chatRef, "@"), 10, 64); err == nil {
+		if uc := userclient.GetCtx(); uc != nil {
+			clientCtx = uc
+		}
+	}
+	chatID, err := tgutil.ParseChatID(clientCtx, chatRef)
+	if err != nil {
+		return nil, fmt.Errorf("invalid chat: %w", err)
+	}
+	msgs, err := tgutil.GetMessagesRange(clientCtx, chatID, int(start), int(end))
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch messages: %w", err)
+	}
+	if len(msgs) == 0 {
+		return nil, fmt.Errorf("no messages found in the specified range")
+	}
+
+	var filter *regexp.Regexp
+	if strings.TrimSpace(filterRef) != "" {
+		filter, err = regexp.Compile(strings.TrimSpace(filterRef))
+		if err != nil {
+			return nil, fmt.Errorf("invalid filter: %w", err)
+		}
+	}
+	files := make([]tfile.TGFileMessage, 0, len(msgs))
+	for _, msg := range msgs {
+		if msg == nil || msg.Media == nil || !mediautil.IsSupported(msg.Media) {
+			continue
+		}
+		if filter != nil {
+			text := msg.GetMessage()
+			if name, err := tgutil.GetMediaFileName(msg.Media); err == nil {
+				text += " " + name
+			}
+			if !filter.MatchString(text) {
+				continue
+			}
+		}
+		file, err := tfile.FromMediaMessage(msg.Media, clientCtx.Raw, msg, tfile.WithNameIfEmpty(tgutil.GenFileNameFromMessage(*msg)))
+		if err != nil {
+			logger.Warnf("Failed to create file from message %d: %v", msg.ID, err)
+			continue
+		}
+		files = append(files, file)
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no savable files found in the specified range")
+	}
+	return files, nil
 }

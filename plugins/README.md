@@ -40,7 +40,7 @@ type Item struct {
 
 ### Write a Parser Plugin
 
-解析器插件可使用 JavaScript 编写, SaveAnyBot 使用 [goja](https://github.com/dop251/goja) 提供运行时, 并向其中注入了以下全局函数或对象:
+解析器插件可使用 JavaScript 编写, SaveAnyBot 使用 [moejs](https://github.com/MoeForge/moejs) 提供运行时, 并向其中注入了以下全局函数或对象:
 
 - **registerParser**: 用于注册解析器, 每个插件必须调用此函数以注册
 - **console.log**: 调用 go 端的 logger 打印日志
@@ -143,6 +143,18 @@ if (response.status) {
 }
 ```
 
+**ghttp.postJSON(url: string, body?: any)** 发起 POST 请求, 将 `body` 序列化为 JSON 并设置 `Content-Type: application/json`, 返回值结构与 `getJSON` 相同:
+
+```js
+const response = ghttp.postJSON("https://example.com/api/parse", {
+    url: "https://example.com/item/123",
+});
+if (response.error) {
+    throw new Error(response.error);
+}
+console.log(response.data);
+```
+
 #### Playwright
 
 使用 `playwright` 对象以发起基于浏览器的请求.
@@ -158,7 +170,7 @@ if (response.error) {
 
 ---
 
-最后别忘了调用 `registerParser` 注册解析器:
+最后调用 `registerParser` 注册解析器:
 
 ```js
 registerParser({
@@ -170,6 +182,5 @@ registerParser({
 
 ### Examples
 
-请先查看 [example_parser_basic.js](./example_parser_basic.js) 了解最简示例解析器插件的实现.
-
-然后查看 [example_parser_danbooru.js](./example_parser_danbooru.js) , 这是一个可直接使用的插件, 用于解析 Danbooru 图片页面并提取图片资源.
+- 基础示例：[example_parser_basic.js](./example_parser_basic.js)
+- 完整示例（Danbooru 图集解析）：[example_parser_danbooru.js](./example_parser_danbooru.js)

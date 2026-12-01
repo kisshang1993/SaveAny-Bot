@@ -1,5 +1,6 @@
 config.toml
 logs/
+/cache/
 tmp/
 data/
 downloads/
@@ -13,3 +14,7 @@ testplugins/
 *.exe
 tmp-*
 saveany-bot
+.codegraph/
+web/ui/node_modules/
+web/dist/*
+!web/dist/.gitkeep
